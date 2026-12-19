@@ -1,4 +1,9 @@
-build
+/build/
+/build_*/
+/build-*/
+/bld/
+/bld_*/
+/bld-*/
 bazel-bin
 bazel-highway
 bazel-out
