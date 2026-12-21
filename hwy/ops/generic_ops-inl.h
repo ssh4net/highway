@@ -1876,6 +1876,12 @@ HWY_INLINE void LoadTransposedBlocks3(D d,
 template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 16)>
 HWY_API void LoadInterleaved3(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2) {
+#if HWY_TARGET <= HWY_AVX3_DL
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved3(d, unaligned, v0, v1, v2);
+    return;
+  }
+#endif
   const RebindToUnsigned<decltype(d)> du;
   using V = VFromD<D>;
   using VU = VFromD<decltype(du)>;
@@ -1967,6 +1973,12 @@ HWY_API void LoadInterleaved3(D d, const TFromD<D>* HWY_RESTRICT unaligned,
 template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 8), HWY_IF_T_SIZE_D(D, 2)>
 HWY_API void LoadInterleaved3(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2) {
+#if HWY_TARGET <= HWY_AVX3
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved3(d, unaligned, v0, v1, v2);
+    return;
+  }
+#endif
   const RebindToUnsigned<decltype(d)> du;
   const Repartition<uint8_t, decltype(du)> du8;
   using V = VFromD<D>;
@@ -2076,6 +2088,12 @@ template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 16)>
 HWY_API void LoadInterleaved4(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2,
                               VFromD<D>& v3) {
+#if HWY_TARGET <= HWY_AVX3_DL
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved4(d, unaligned, v0, v1, v2, v3);
+    return;
+  }
+#endif
   const Repartition<uint64_t, decltype(d)> d64;
   using V64 = VFromD<decltype(d64)>;
   using V = VFromD<D>;
@@ -2114,6 +2132,12 @@ template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 8)>
 HWY_API void LoadInterleaved4(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2,
                               VFromD<D>& v3) {
+#if HWY_TARGET <= HWY_AVX3
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved4(d, unaligned, v0, v1, v2, v3);
+    return;
+  }
+#endif
   // In the last step, we interleave by half of the block size, which is usually
   // 8 bytes but half that for 8-bit x8 vectors.
   using TW = hwy::UnsignedFromSize<d.MaxBytes() == 8 ? 4 : 8>;
@@ -2152,6 +2176,12 @@ template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 4)>
 HWY_API void LoadInterleaved4(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2,
                               VFromD<D>& v3) {
+#if HWY_TARGET <= HWY_AVX3
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved4(d, unaligned, v0, v1, v2, v3);
+    return;
+  }
+#endif
   using V = VFromD<D>;
   V vA;  // v3210[4] v3210[0]
   V vB;  // v3210[5] v3210[1]
@@ -2173,6 +2203,12 @@ template <class D, HWY_IF_LANES_PER_BLOCK_D(D, 2)>
 HWY_API void LoadInterleaved4(D d, const TFromD<D>* HWY_RESTRICT unaligned,
                               VFromD<D>& v0, VFromD<D>& v1, VFromD<D>& v2,
                               VFromD<D>& v3) {
+#if HWY_TARGET <= HWY_AVX3
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3LoadInterleaved4(d, unaligned, v0, v1, v2, v3);
+    return;
+  }
+#endif
   VFromD<D> vA, vB, vC, vD;
   detail::LoadTransposedBlocks4(d, unaligned, vA, vB, vC, vD);
   v0 = InterleaveLower(d, vA, vC);
@@ -2248,6 +2284,12 @@ HWY_INLINE void StoreTransposedBlocks3(VFromD<D> A, VFromD<D> B, VFromD<D> C,
 template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_GT_D(D, 8)>
 HWY_API void StoreInterleaved3(VFromD<D> v0, VFromD<D> v1, VFromD<D> v2, D d,
                                TFromD<D>* HWY_RESTRICT unaligned) {
+#if HWY_TARGET <= HWY_AVX3_DL
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3StoreInterleaved3(v0, v1, v2, d, unaligned);
+    return;
+  }
+#endif
   const RebindToUnsigned<decltype(d)> du;
   using TU = TFromD<decltype(du)>;
   using VU = VFromD<decltype(du)>;
@@ -2299,6 +2341,12 @@ HWY_API void StoreInterleaved3(VFromD<D> v0, VFromD<D> v1, VFromD<D> v2, D d,
 template <class D, HWY_IF_T_SIZE_D(D, 2), HWY_IF_V_SIZE_GT_D(D, 8)>
 HWY_API void StoreInterleaved3(VFromD<D> v0, VFromD<D> v1, VFromD<D> v2, D d,
                                TFromD<D>* HWY_RESTRICT unaligned) {
+#if HWY_TARGET <= HWY_AVX3
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64) {
+    detail::Avx3StoreInterleaved3(v0, v1, v2, d, unaligned);
+    return;
+  }
+#endif
   const Repartition<uint8_t, decltype(d)> du8;
   using VU8 = VFromD<decltype(du8)>;
   const VU8 k2 = Set(du8, uint8_t{2 * sizeof(TFromD<D>)});

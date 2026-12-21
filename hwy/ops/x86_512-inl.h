@@ -9028,6 +9028,193 @@ HWY_API void StoreTransposedBlocks4(const VFromD<D> i, const VFromD<D> j,
   StoreU(out3, d, unaligned + 3 * N);
 }
 
+// ------------------------------ Native 512-bit Load/StoreInterleaved3 & Load4
+
+template <typename TU, size_t kN>
+struct Avx3IdxTable {
+  alignas(64) TU v[kN];
+};
+
+#if HWY_TARGET <= HWY_AVX3_DL
+HWY_INLINE Vec512<uint8_t> Avx3Perm2(Vec512<uint8_t> a, Vec512<uint8_t> idx,
+                                     Vec512<uint8_t> b) {
+  return Vec512<uint8_t>{_mm512_permutex2var_epi8(a.raw, idx.raw, b.raw)};
+}
+#endif
+HWY_INLINE Vec512<uint16_t> Avx3Perm2(Vec512<uint16_t> a, Vec512<uint16_t> idx,
+                                      Vec512<uint16_t> b) {
+  return Vec512<uint16_t>{_mm512_permutex2var_epi16(a.raw, idx.raw, b.raw)};
+}
+HWY_INLINE Vec512<uint32_t> Avx3Perm2(Vec512<uint32_t> a, Vec512<uint32_t> idx,
+                                      Vec512<uint32_t> b) {
+  return Vec512<uint32_t>{_mm512_permutex2var_epi32(a.raw, idx.raw, b.raw)};
+}
+HWY_INLINE Vec512<uint64_t> Avx3Perm2(Vec512<uint64_t> a, Vec512<uint64_t> idx,
+                                      Vec512<uint64_t> b) {
+  return Vec512<uint64_t>{_mm512_permutex2var_epi64(a.raw, idx.raw, b.raw)};
+}
+
+template <typename TU, size_t kN, size_t kCh>
+constexpr Avx3IdxTable<TU, kN> MakeAvx3Load3ABIdx() {
+  Avx3IdxTable<TU, kN> t = {};
+  for (size_t k = 0; k < kN; ++k) {
+    const size_t g = 3 * k + kCh;
+    t.v[k] = static_cast<TU>(g < 2 * kN ? g : 0);
+  }
+  return t;
+}
+
+template <typename TU, size_t kN, size_t kCh>
+constexpr Avx3IdxTable<TU, kN> MakeAvx3Load3CIdx() {
+  Avx3IdxTable<TU, kN> t = {};
+  for (size_t k = 0; k < kN; ++k) {
+    const size_t g = 3 * k + kCh;
+    t.v[k] = static_cast<TU>(g < 2 * kN ? k : (g - kN));
+  }
+  return t;
+}
+
+template <typename TU, size_t kN, size_t kChunk>
+constexpr Avx3IdxTable<TU, kN> MakeAvx3Store3ABIdx() {
+  Avx3IdxTable<TU, kN> t = {};
+  for (size_t j = 0; j < kN; ++j) {
+    const size_t g = kChunk * kN + j;
+    const size_t c = g % 3;
+    const size_t k = g / 3;
+    t.v[j] = static_cast<TU>(c == 0 ? k : (c == 1 ? (kN + k) : 0));
+  }
+  return t;
+}
+
+template <typename TU, size_t kN, size_t kChunk>
+constexpr Avx3IdxTable<TU, kN> MakeAvx3Store3CIdx() {
+  Avx3IdxTable<TU, kN> t = {};
+  for (size_t j = 0; j < kN; ++j) {
+    const size_t g = kChunk * kN + j;
+    const size_t c = g % 3;
+    const size_t k = g / 3;
+    t.v[j] = static_cast<TU>(c == 2 ? (kN + k) : j);
+  }
+  return t;
+}
+
+template <typename TU, size_t kN, size_t kPair>
+constexpr Avx3IdxTable<TU, kN> MakeAvx3Load4Idx() {
+  Avx3IdxTable<TU, kN> t = {};
+  for (size_t k = 0; k < kN; ++k) {
+    if (k < (kN >> 1)) {
+      t.v[k] = static_cast<TU>(4 * k + 2 * kPair);
+    } else {
+      t.v[k] = static_cast<TU>(4 * (k - (kN >> 1)) + 2 * kPair + 1);
+    }
+  }
+  return t;
+}
+
+#define HWY_IF_AVX3_PERM2_D(D)                                                \
+  hwy::EnableIf<HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64 &&               \
+                (sizeof(TFromD<D>) >= 2 || HWY_TARGET <= HWY_AVX3_DL)>* =     \
+      nullptr
+
+#define HWY_IF_NOT_AVX3_PERM2_D(D)                                            \
+  hwy::EnableIf<!(HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 64 &&             \
+                  (sizeof(TFromD<D>) >= 2 || HWY_TARGET <= HWY_AVX3_DL))>* =  \
+      nullptr
+
+// 3-channel deinterleave/interleave via vpermt2b/vpermt2w beats the 9-shuffle
+// TableLookupBytesOr0 + Xor3 + Load/StoreTransposedBlocks3 fallback for 8-bit
+// and 16-bit lanes; 32-bit and 64-bit use the existing vshufi64x2/vpblendm
+// path which avoids 512-bit permute port bottlenecks.
+template <class D, HWY_IF_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3LoadInterleaved3(D d,
+                                     const TFromD<D>* HWY_RESTRICT unaligned,
+                                     VFromD<D>& v0, VFromD<D>& v1,
+                                     VFromD<D>& v2) {
+  const RebindToUnsigned<D> du;
+  using TU = TFromD<decltype(du)>;
+  constexpr size_t kN = 64 / sizeof(TU);
+  static constexpr Avx3IdxTable<TU, kN> kAB0 = MakeAvx3Load3ABIdx<TU, kN, 0>();
+  static constexpr Avx3IdxTable<TU, kN> kC0 = MakeAvx3Load3CIdx<TU, kN, 0>();
+  static constexpr Avx3IdxTable<TU, kN> kAB1 = MakeAvx3Load3ABIdx<TU, kN, 1>();
+  static constexpr Avx3IdxTable<TU, kN> kC1 = MakeAvx3Load3CIdx<TU, kN, 1>();
+  static constexpr Avx3IdxTable<TU, kN> kAB2 = MakeAvx3Load3ABIdx<TU, kN, 2>();
+  static constexpr Avx3IdxTable<TU, kN> kC2 = MakeAvx3Load3CIdx<TU, kN, 2>();
+  const auto A = BitCast(du, LoadU(d, unaligned + 0 * kN));
+  const auto B = BitCast(du, LoadU(d, unaligned + 1 * kN));
+  const auto C = BitCast(du, LoadU(d, unaligned + 2 * kN));
+  const auto t0 = Avx3Perm2(A, Load(du, kAB0.v), B);
+  const auto t1 = Avx3Perm2(A, Load(du, kAB1.v), B);
+  const auto t2 = Avx3Perm2(A, Load(du, kAB2.v), B);
+  v0 = BitCast(d, Avx3Perm2(t0, Load(du, kC0.v), C));
+  v1 = BitCast(d, Avx3Perm2(t1, Load(du, kC1.v), C));
+  v2 = BitCast(d, Avx3Perm2(t2, Load(du, kC2.v), C));
+}
+
+template <class D, HWY_IF_NOT_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3LoadInterleaved3(D, const TFromD<D>* HWY_RESTRICT,
+                                     VFromD<D>&, VFromD<D>&, VFromD<D>&) {}
+
+template <class D, HWY_IF_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3StoreInterleaved3(VFromD<D> v0, VFromD<D> v1, VFromD<D> v2,
+                                      D d, TFromD<D>* HWY_RESTRICT unaligned) {
+  const RebindToUnsigned<D> du;
+  using TU = TFromD<decltype(du)>;
+  constexpr size_t kN = 64 / sizeof(TU);
+  static constexpr Avx3IdxTable<TU, kN> kAB0 = MakeAvx3Store3ABIdx<TU, kN, 0>();
+  static constexpr Avx3IdxTable<TU, kN> kC0 = MakeAvx3Store3CIdx<TU, kN, 0>();
+  static constexpr Avx3IdxTable<TU, kN> kAB1 = MakeAvx3Store3ABIdx<TU, kN, 1>();
+  static constexpr Avx3IdxTable<TU, kN> kC1 = MakeAvx3Store3CIdx<TU, kN, 1>();
+  static constexpr Avx3IdxTable<TU, kN> kAB2 = MakeAvx3Store3ABIdx<TU, kN, 2>();
+  static constexpr Avx3IdxTable<TU, kN> kC2 = MakeAvx3Store3CIdx<TU, kN, 2>();
+  const auto u0 = BitCast(du, v0);
+  const auto u1 = BitCast(du, v1);
+  const auto u2 = BitCast(du, v2);
+  const auto t0 = Avx3Perm2(u0, Load(du, kAB0.v), u1);
+  const auto t1 = Avx3Perm2(u0, Load(du, kAB1.v), u1);
+  const auto t2 = Avx3Perm2(u0, Load(du, kAB2.v), u1);
+  StoreU(BitCast(d, Avx3Perm2(t0, Load(du, kC0.v), u2)), d, unaligned + 0 * kN);
+  StoreU(BitCast(d, Avx3Perm2(t1, Load(du, kC1.v), u2)), d, unaligned + 1 * kN);
+  StoreU(BitCast(d, Avx3Perm2(t2, Load(du, kC2.v), u2)), d, unaligned + 2 * kN);
+}
+
+template <class D, HWY_IF_NOT_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3StoreInterleaved3(VFromD<D>, VFromD<D>, VFromD<D>, D,
+                                      TFromD<D>* HWY_RESTRICT) {}
+
+template <class D, HWY_IF_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3LoadInterleaved4(D d,
+                                     const TFromD<D>* HWY_RESTRICT unaligned,
+                                     VFromD<D>& v0, VFromD<D>& v1,
+                                     VFromD<D>& v2, VFromD<D>& v3) {
+  const RebindToUnsigned<D> du;
+  using TU = TFromD<decltype(du)>;
+  constexpr size_t kN = 64 / sizeof(TU);
+  static constexpr Avx3IdxTable<TU, kN> kIdx01 = MakeAvx3Load4Idx<TU, kN, 0>();
+  static constexpr Avx3IdxTable<TU, kN> kIdx23 = MakeAvx3Load4Idx<TU, kN, 1>();
+  const auto idx01 = Load(du, kIdx01.v);
+  const auto idx23 = Load(du, kIdx23.v);
+  const auto A = BitCast(du, LoadU(d, unaligned + 0 * kN));
+  const auto B = BitCast(du, LoadU(d, unaligned + 1 * kN));
+  const auto C = BitCast(du, LoadU(d, unaligned + 2 * kN));
+  const auto D_ = BitCast(du, LoadU(d, unaligned + 3 * kN));
+  const auto t01_ab = Avx3Perm2(A, idx01, B);
+  const auto t23_ab = Avx3Perm2(A, idx23, B);
+  const auto t01_cd = Avx3Perm2(C, idx01, D_);
+  const auto t23_cd = Avx3Perm2(C, idx23, D_);
+  v0 = BitCast(d, ConcatLowerLower(du, t01_cd, t01_ab));
+  v1 = BitCast(d, ConcatUpperUpper(du, t01_cd, t01_ab));
+  v2 = BitCast(d, ConcatLowerLower(du, t23_cd, t23_ab));
+  v3 = BitCast(d, ConcatUpperUpper(du, t23_cd, t23_ab));
+}
+
+template <class D, HWY_IF_NOT_AVX3_PERM2_D(D)>
+HWY_INLINE void Avx3LoadInterleaved4(D, const TFromD<D>* HWY_RESTRICT,
+                                     VFromD<D>&, VFromD<D>&, VFromD<D>&,
+                                     VFromD<D>&) {}
+
+#undef HWY_IF_AVX3_PERM2_D
+#undef HWY_IF_NOT_AVX3_PERM2_D
+
 }  // namespace detail
 
 // ------------------------------ Additional mask logical operations
