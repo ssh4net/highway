@@ -10250,6 +10250,26 @@ HWY_API VFromD<D> MaxOfLanes(D d, VFromD<D> v) {
   return VFromD<D>{_mm256_broadcastw_epi16(max.raw)};
 }
 
+// ------------------------------ Native 256-bit ReduceSum
+
+template <class D, HWY_IF_V_SIZE_D(D, 32), HWY_IF_UI8_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m256i s64 = _mm256_sad_epu8(v.raw, _mm256_setzero_si256());
+  const __m128i lo = _mm256_castsi256_si128(s64);
+  const __m128i hi = _mm256_extracti128_si256(s64, 1);
+  const __m128i s2 = _mm_add_epi64(lo, hi);
+  const __m128i s1 =
+      _mm_add_epi64(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(1, 0, 3, 2)));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 32), HWY_IF_NOT_T_SIZE_D(D, 1),
+          HWY_IF_NOT_SPECIAL_FLOAT_D(D)>
+HWY_API TFromD<D> ReduceSum(D d, VFromD<D> v) {
+  const Half<decltype(d)> dh;
+  return ReduceSum(dh, LowerHalf(dh, v) + UpperHalf(dh, v));
+}
+
 // ------------------------------ Other reductions in generic_ops
 
 // ------------------------------ BitShuffle

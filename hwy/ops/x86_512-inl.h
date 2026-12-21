@@ -9309,6 +9309,27 @@ HWY_API VFromD<D> MaxOfLanes(D /* d */, VFromD<D> v) {
   return VFromD<D>{_mm512_broadcastw_epi16(m128.raw)};
 }
 
+// ------------------------------ Native 512-bit ReduceSum
+
+template <class D, HWY_IF_V_SIZE_D(D, 64), HWY_IF_UI8_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m512i s64 = _mm512_sad_epu8(v.raw, _mm512_setzero_si512());
+  const __m256i s4 = _mm256_add_epi64(_mm512_castsi512_si256(s64),
+                                      _mm512_extracti64x4_epi64(s64, 1));
+  const __m128i s2 = _mm_add_epi64(_mm256_castsi256_si128(s4),
+                                   _mm256_extracti128_si256(s4, 1));
+  const __m128i s1 =
+      _mm_add_epi64(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(1, 0, 3, 2)));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 64), HWY_IF_NOT_T_SIZE_D(D, 1),
+          HWY_IF_NOT_SPECIAL_FLOAT_D(D)>
+HWY_API TFromD<D> ReduceSum(D d, VFromD<D> v) {
+  const Half<decltype(d)> dh;
+  return ReduceSum(dh, LowerHalf(dh, v) + UpperHalf(dh, v));
+}
+
 // ------------------------------ BitShuffle
 #if HWY_TARGET <= HWY_AVX3_DL
 template <class V, class VI, HWY_IF_UI64(TFromV<V>), HWY_IF_UI8(TFromV<VI>),

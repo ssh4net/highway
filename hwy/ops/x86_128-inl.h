@@ -15599,6 +15599,113 @@ HWY_API VFromD<D> MaskedLoadExpandOr(VFromD<D> no, MFromD<D> mask, D d,
 
 #endif  // HWY_TARGET <= HWY_AVX3
 
+// ------------------------------ Native ReduceSum (narrowing, no broadcast)
+
+#ifdef HWY_NATIVE_REDUCE_SUM
+#undef HWY_NATIVE_REDUCE_SUM
+#else
+#define HWY_NATIVE_REDUCE_SUM
+#endif
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_F32_D(D)>
+HWY_API float ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128 shuf = _mm_movehl_ps(v.raw, v.raw);
+  const __m128 s2 = _mm_add_ps(v.raw, shuf);
+#if HWY_TARGET <= HWY_SSSE3
+  const __m128 s1 = _mm_add_ss(s2, _mm_movehdup_ps(s2));
+#else
+  const __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, _MM_SHUFFLE(1, 1, 1, 1)));
+#endif
+  return _mm_cvtss_f32(s1);
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 8), HWY_IF_F32_D(D)>
+HWY_API float ReduceSum(D /* d */, VFromD<D> v) {
+#if HWY_TARGET <= HWY_SSSE3
+  return _mm_cvtss_f32(_mm_add_ss(v.raw, _mm_movehdup_ps(v.raw)));
+#else
+  return _mm_cvtss_f32(
+      _mm_add_ss(v.raw, _mm_shuffle_ps(v.raw, v.raw, _MM_SHUFFLE(1, 1, 1, 1))));
+#endif
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_F64_D(D)>
+HWY_API double ReduceSum(D /* d */, VFromD<D> v) {
+  return _mm_cvtsd_f64(_mm_add_sd(v.raw, _mm_unpackhi_pd(v.raw, v.raw)));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_UI64_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  return GetLane(
+      VFromD<D>{_mm_add_epi64(v.raw, _mm_shuffle_epi32(v.raw, _MM_SHUFFLE(1, 0, 3, 2)))});
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_UI32_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s2 =
+      _mm_add_epi32(v.raw, _mm_shuffle_epi32(v.raw, _MM_SHUFFLE(1, 0, 3, 2)));
+#if HWY_TARGET <= HWY_AVX2
+  const __m128i s1 = _mm_add_epi32(s2, _mm_srli_epi64(s2, 32));
+#else
+  const __m128i s1 =
+      _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(1, 1, 1, 1)));
+#endif
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 8), HWY_IF_UI32_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+#if HWY_TARGET <= HWY_AVX2
+  const __m128i s1 = _mm_add_epi32(v.raw, _mm_srli_epi64(v.raw, 32));
+#else
+  const __m128i s1 =
+      _mm_add_epi32(v.raw, _mm_shuffle_epi32(v.raw, _MM_SHUFFLE(1, 1, 1, 1)));
+#endif
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_UI16_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s4 =
+      _mm_add_epi16(v.raw, _mm_shuffle_epi32(v.raw, _MM_SHUFFLE(1, 0, 3, 2)));
+  const __m128i s2 = _mm_add_epi16(s4, _mm_srli_epi64(s4, 32));
+  const __m128i s1 = _mm_add_epi16(s2, _mm_srli_epi32(s2, 16));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 8), HWY_IF_UI16_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s2 = _mm_add_epi16(v.raw, _mm_srli_epi64(v.raw, 32));
+  const __m128i s1 = _mm_add_epi16(s2, _mm_srli_epi32(s2, 16));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 4), HWY_IF_UI16_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s1 = _mm_add_epi16(v.raw, _mm_srli_epi32(v.raw, 16));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 16), HWY_IF_UI8_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s64 = _mm_sad_epu8(v.raw, _mm_setzero_si128());
+  const __m128i s1 =
+      _mm_add_epi64(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(1, 0, 3, 2)));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 8), HWY_IF_UI8_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s64 = _mm_sad_epu8(v.raw, _mm_setzero_si128());
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s64));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 2), HWY_IF_UI8_D(D)>
+HWY_API TFromD<D> ReduceSum(D /* d */, VFromD<D> v) {
+  const __m128i s1 = _mm_add_epi8(v.raw, _mm_srli_si128(v.raw, 1));
+  return static_cast<TFromD<D>>(_mm_cvtsi128_si32(s1));
+}
+
 // ------------------------------ StoreInterleaved2/3/4
 
 // HWY_NATIVE_LOAD_STORE_INTERLEAVED not set, hence defined in

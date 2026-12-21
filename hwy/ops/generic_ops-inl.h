@@ -1345,10 +1345,21 @@ HWY_API VFromD<D> MaxOfLanes(D d, VFromD<D> v) {
   return detail::ReduceWithinBlocks(d, f, v);
 }
 
-template <class D, HWY_IF_REDUCE_D(D)>
+template <class D, HWY_IF_REDUCE_D(D), HWY_IF_SPECIAL_FLOAT_D(D)>
 HWY_API TFromD<D> ReduceSum(D d, VFromD<D> v) {
   return GetLane(SumOfLanes(d, v));
 }
+#if (defined(HWY_NATIVE_REDUCE_SUM) == defined(HWY_TARGET_TOGGLE))
+#ifdef HWY_NATIVE_REDUCE_SUM
+#undef HWY_NATIVE_REDUCE_SUM
+#else
+#define HWY_NATIVE_REDUCE_SUM
+#endif
+template <class D, HWY_IF_REDUCE_D(D), HWY_IF_NOT_SPECIAL_FLOAT_D(D)>
+HWY_API TFromD<D> ReduceSum(D d, VFromD<D> v) {
+  return GetLane(SumOfLanes(d, v));
+}
+#endif  // HWY_NATIVE_REDUCE_SUM
 template <class D, HWY_IF_REDUCE_D(D)>
 HWY_API TFromD<D> ReduceMin(D d, VFromD<D> v) {
   return GetLane(MinOfLanes(d, v));
@@ -1358,6 +1369,16 @@ HWY_API TFromD<D> ReduceMax(D d, VFromD<D> v) {
   return GetLane(MaxOfLanes(d, v));
 }
 
+#else
+// Keep HWY_NATIVE_REDUCE_SUM in sync with HWY_TARGET_TOGGLE when
+// HWY_NATIVE_REDUCE_SCALAR is set by the target (e.g., EMU128, NEON, SVE, RVV).
+#if (defined(HWY_NATIVE_REDUCE_SUM) == defined(HWY_TARGET_TOGGLE))
+#ifdef HWY_NATIVE_REDUCE_SUM
+#undef HWY_NATIVE_REDUCE_SUM
+#else
+#define HWY_NATIVE_REDUCE_SUM
+#endif
+#endif  // HWY_NATIVE_REDUCE_SUM
 #endif  // HWY_NATIVE_REDUCE_SCALAR
 
 // Corner cases for both generic and native implementations:
