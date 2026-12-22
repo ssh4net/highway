@@ -13065,8 +13065,35 @@ HWY_API VFromD<D> DemoteTo(D /* tag */, VFromD<Rebind<uint64_t, D>> v) {
   return VFromD<D>{_mm_cvtepu64_ps(v.raw)};
 }
 #else
-// Generic for all vector lengths on SSE2/SSSE3/SSE4/AVX2
+#if HWY_ARCH_X86_64
+// Native scalar cvtsi2ssq for 1- and 2-lane int64_t -> float32 (exact single
+// IEEE-754 rounding; avoids 24-insn f64 TwoSum split on SSE2..SSE4).
+template <class D, HWY_IF_V_SIZE_LE_D(D, 4), HWY_IF_F32_D(D)>
+HWY_API VFromD<D> DemoteTo(D /* tag */, VFromD<Rebind<int64_t, D>> v) {
+  return VFromD<D>{_mm_cvtsi64_ss(_mm_setzero_ps(), _mm_cvtsi128_si64(v.raw))};
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 8), HWY_IF_F32_D(D)>
+HWY_API VFromD<D> DemoteTo(D /* tag */, VFromD<Rebind<int64_t, D>> v) {
+  const int64_t i0 = _mm_cvtsi128_si64(v.raw);
+#if HWY_TARGET <= HWY_SSE4
+  const int64_t i1 = _mm_extract_epi64(v.raw, 1);
+#else
+  const int64_t i1 = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v.raw, v.raw));
+#endif
+  const __m128 z = _mm_setzero_ps();
+  const __m128 f0 = _mm_cvtsi64_ss(z, i0);
+  const __m128 f1 = _mm_cvtsi64_ss(z, i1);
+  return VFromD<D>{_mm_unpacklo_ps(f0, f1)};
+}
+#endif  // HWY_ARCH_X86_64
+
+// Generic for wider vectors (AVX2 N=4) and 32-bit x86 (SSE2/SSSE3/SSE4/AVX2).
+#if HWY_ARCH_X86_64
+template <class D, HWY_IF_V_SIZE_GT_D(D, 8), HWY_IF_F32_D(D)>
+#else
 template <class D, HWY_IF_F32_D(D)>
+#endif
 HWY_API VFromD<D> DemoteTo(D df32, VFromD<Rebind<int64_t, D>> v) {
   const Rebind<double, decltype(df32)> df64;
   const RebindToUnsigned<decltype(df64)> du64;
