@@ -6232,12 +6232,43 @@ HWY_API VW RearrangeToOddPlusEven(const VW sum0, const VW sum1) {
 #define HWY_NATIVE_WIDEN_MUL_ACCUMULATE
 #endif
 
+#if HWY_TARGET <= HWY_SSE2
+template <class D, HWY_IF_INTEGER(TFromD<D>), HWY_IF_T_SIZE_D(D, 8),
+          class DN = RepartitionToNarrow<D>>
+HWY_API VFromD<D> WidenMulAccumulate(D /*d*/, VFromD<DN> mul, VFromD<DN> x,
+                                     VFromD<D> low, VFromD<D>& high) {
+  // On x86, 64x64 Mul is either emulated (SSE2..AVX2) or slower than 32x32->64
+  // MulEven (vpmuldq/vpmuludq on AVX3+). Zero-extending places narrow lanes in
+  // the even 32-bit positions (and folds loads into vpmovzxdq on AVX2/AVX3),
+  // while MulEven ignores the upper 32-bit lanes.
+  const DN dn;
+  const RebindToUnsigned<D> du;
+  const RebindToUnsigned<DN> dnu;
+  const auto mul_u = BitCast(dnu, mul);
+  const auto x_u = BitCast(dnu, x);
+  const auto prod_hi = MulEven(BitCast(dn, PromoteUpperTo(du, mul_u)),
+                               BitCast(dn, PromoteUpperTo(du, x_u)));
+  const auto prod_lo = MulEven(BitCast(dn, PromoteLowerTo(du, mul_u)),
+                               BitCast(dn, PromoteLowerTo(du, x_u)));
+  high = Add(high, prod_hi);
+  return Add(low, prod_lo);
+}
+
+template <class D, HWY_IF_INTEGER(TFromD<D>), HWY_IF_NOT_T_SIZE_D(D, 8),
+          class DN = RepartitionToNarrow<D>>
+HWY_API VFromD<D> WidenMulAccumulate(D d, VFromD<DN> mul, VFromD<DN> x,
+                                     VFromD<D> low, VFromD<D>& high) {
+  high = MulAdd(PromoteUpperTo(d, mul), PromoteUpperTo(d, x), high);
+  return MulAdd(PromoteLowerTo(d, mul), PromoteLowerTo(d, x), low);
+}
+#else
 template <class D, HWY_IF_INTEGER(TFromD<D>), class DN = RepartitionToNarrow<D>>
 HWY_API VFromD<D> WidenMulAccumulate(D d, VFromD<DN> mul, VFromD<DN> x,
                                      VFromD<D> low, VFromD<D>& high) {
   high = MulAdd(PromoteUpperTo(d, mul), PromoteUpperTo(d, x), high);
   return MulAdd(PromoteLowerTo(d, mul), PromoteLowerTo(d, x), low);
 }
+#endif  // HWY_TARGET <= HWY_SSE2
 
 #endif  // HWY_NATIVE_WIDEN_MUL_ACCUMULATE
 

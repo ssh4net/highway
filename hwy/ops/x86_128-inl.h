@@ -15359,13 +15359,30 @@ HWY_API size_t StoreMaskBits(D d, MFromD<D> mask, uint8_t* bits) {
 
 // ------------------------------ Mask testing
 
-template <class D, HWY_IF_V_SIZE_LE_D(D, 16)>
+// Specialize for 16-bit lanes to avoid pxor + packsswb before pmovmskb.
+// This assumes each mask lane is 0 or ~0 (matching x86_256-inl.h).
+template <class D, HWY_IF_V_SIZE_LE_D(D, 16), HWY_IF_T_SIZE_D(D, 2)>
+HWY_API bool AllFalse(D d, MFromD<D> mask) {
+  const Repartition<uint8_t, decltype(d)> d8;
+  const MFromD<decltype(d8)> mask8 =
+      MaskFromVec(BitCast(d8, VecFromMask(d, mask)));
+  return BitsFromMask(d8, mask8) == 0;
+}
+template <class D, HWY_IF_V_SIZE_LE_D(D, 16), HWY_IF_NOT_T_SIZE_D(D, 2)>
 HWY_API bool AllFalse(D d, MFromD<D> mask) {
   // Cheaper than PTEST, which is 2 uop / 3L.
   return BitsFromMask(d, mask) == 0;
 }
 
-template <class D, HWY_IF_V_SIZE_LE_D(D, 16)>
+template <class D, HWY_IF_V_SIZE_LE_D(D, 16), HWY_IF_T_SIZE_D(D, 2)>
+HWY_API bool AllTrue(D d, MFromD<D> mask) {
+  const Repartition<uint8_t, decltype(d)> d8;
+  const MFromD<decltype(d8)> mask8 =
+      MaskFromVec(BitCast(d8, VecFromMask(d, mask)));
+  constexpr uint64_t kAllBits = (1ull << MaxLanes(d8)) - 1;
+  return BitsFromMask(d8, mask8) == kAllBits;
+}
+template <class D, HWY_IF_V_SIZE_LE_D(D, 16), HWY_IF_NOT_T_SIZE_D(D, 2)>
 HWY_API bool AllTrue(D d, MFromD<D> mask) {
   constexpr uint64_t kAllBits = (1ull << MaxLanes(d)) - 1;
   return BitsFromMask(d, mask) == kAllBits;

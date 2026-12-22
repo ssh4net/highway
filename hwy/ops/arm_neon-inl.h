@@ -5130,35 +5130,37 @@ HWY_API VFromD<D> DemoteTo(D d32, VFromD<Rebind<double, D>> v) {
 
 #endif  // HWY_HAVE_FLOAT64
 
+#if HWY_ARCH_ARM_A64
+namespace detail {
+HWY_INLINE float32x2_t DemoteI64ToF32(int64x2_t v) {
+  const float f0 = static_cast<float>(vgetq_lane_s64(v, 0));
+  const float f1 = static_cast<float>(vgetq_lane_s64(v, 1));
+  return vset_lane_f32(f1, vdup_n_f32(f0), 1);
+}
+HWY_INLINE float32x2_t DemoteI64ToF32(int64x1_t v) {
+  return vdup_n_f32(static_cast<float>(vget_lane_s64(v, 0)));
+}
+HWY_INLINE float32x2_t DemoteU64ToF32(uint64x2_t v) {
+  const float f0 = static_cast<float>(vgetq_lane_u64(v, 0));
+  const float f1 = static_cast<float>(vgetq_lane_u64(v, 1));
+  return vset_lane_f32(f1, vdup_n_f32(f0), 1);
+}
+HWY_INLINE float32x2_t DemoteU64ToF32(uint64x1_t v) {
+  return vdup_n_f32(static_cast<float>(vget_lane_u64(v, 0)));
+}
+}  // namespace detail
+#endif  // HWY_ARCH_ARM_A64
+
 template <class D, HWY_IF_F32_D(D)>
 HWY_API VFromD<D> DemoteTo(D df32, VFromD<Rebind<int64_t, D>> v) {
+#if HWY_ARCH_ARM_A64
+  // Native scalar SCVTF performs exact single-rounded IEEE-754 int64->float
+  // conversion in 2-5 instructions (vs 24-instruction f64 TwoSum split).
+  (void)df32;
+  return VFromD<D>{detail::DemoteI64ToF32(v.raw)};
+#else
   const Rebind<int64_t, decltype(df32)> di64;
   const RebindToUnsigned<decltype(di64)> du64;
-
-#if HWY_ARCH_ARM_A64
-  const RebindToFloat<decltype(du64)> df64;
-
-  const auto k2p64_63 = Set(df64, 27670116110564327424.0);
-  const auto f64_hi52 =
-      Xor(BitCast(df64, ShiftRight<12>(BitCast(du64, v))), k2p64_63) - k2p64_63;
-  const auto f64_lo12 =
-      ConvertTo(df64, And(BitCast(du64, v), Set(du64, uint64_t{0x00000FFF})));
-
-  const auto f64_sum = f64_hi52 + f64_lo12;
-  const auto f64_carry = (f64_hi52 - f64_sum) + f64_lo12;
-
-  const auto f64_sum_is_inexact =
-      ShiftRight<63>(BitCast(du64, VecFromMask(df64, f64_carry != Zero(df64))));
-  const auto f64_bits_decrement =
-      And(ShiftRight<63>(BitCast(du64, Xor(f64_sum, f64_carry))),
-          f64_sum_is_inexact);
-
-  const auto adj_f64_val = BitCast(
-      df64,
-      Or(BitCast(du64, f64_sum) - f64_bits_decrement, f64_sum_is_inexact));
-
-  return DemoteTo(df32, adj_f64_val);
-#else
   const RebindToUnsigned<decltype(df32)> du32;
   const auto hi23 = TruncateTo(du32, ShiftRight<41>(BitCast(du64, v)));
   const auto mid23 = And(TruncateTo(du32, ShiftRight<18>(BitCast(du64, v))),
@@ -5196,25 +5198,10 @@ HWY_API VFromD<D> DemoteTo(D df32, VFromD<Rebind<int64_t, D>> v) {
 template <class D, HWY_IF_F32_D(D)>
 HWY_API VFromD<D> DemoteTo(D df32, VFromD<Rebind<uint64_t, D>> v) {
 #if HWY_ARCH_ARM_A64
-  const Rebind<uint64_t, decltype(df32)> du64;
-  const RebindToFloat<decltype(du64)> df64;
-
-  const auto k2p64 = Set(df64, 18446744073709551616.0);
-  const auto f64_hi52 = Or(BitCast(df64, ShiftRight<12>(v)), k2p64) - k2p64;
-  const auto f64_lo12 =
-      ConvertTo(df64, And(v, Set(du64, uint64_t{0x00000FFF})));
-
-  const auto f64_sum = f64_hi52 + f64_lo12;
-  const auto f64_carry = (f64_hi52 - f64_sum) + f64_lo12;
-  const auto f64_sum_is_inexact =
-      ShiftRight<63>(BitCast(du64, VecFromMask(df64, f64_carry != Zero(df64))));
-
-  const auto adj_f64_val = BitCast(
-      df64,
-      Or(BitCast(du64, f64_sum) - ShiftRight<63>(BitCast(du64, f64_carry)),
-         f64_sum_is_inexact));
-
-  return DemoteTo(df32, adj_f64_val);
+  // Native scalar UCVTF performs exact single-rounded IEEE-754 uint64->float
+  // conversion in 2-5 instructions (vs 24-instruction f64 TwoSum split).
+  (void)df32;
+  return VFromD<D>{detail::DemoteU64ToF32(v.raw)};
 #else
   const RebindToUnsigned<decltype(df32)> du32;
 
@@ -8845,6 +8832,32 @@ HWY_API VFromD<D> OrderedDemote2To(D d, V a, V b) {
   return ReorderDemote2To(d, a, b);
 }
 
+#if HWY_ARCH_ARM_A64
+// ------------------------------ OrderedDemote2MasksTo (ConcatEven / vuzp1)
+#ifdef HWY_NATIVE_ORDERED_DEMOTE_2_MASKS_TO
+#undef HWY_NATIVE_ORDERED_DEMOTE_2_MASKS_TO
+#else
+#define HWY_NATIVE_ORDERED_DEMOTE_2_MASKS_TO
+#endif
+
+template <class DTo, class DFrom>
+HWY_API MFromD<DTo> OrderedDemote2MasksTo(DTo d_to, DFrom d_from,
+                                          MFromD<DFrom> a, MFromD<DFrom> b) {
+  static_assert(
+      sizeof(TFromD<DTo>) == sizeof(TFromD<DFrom>) / 2,
+      "sizeof(TFromD<DTo>) must be equal to sizeof(TFromD<DFrom>) / 2");
+  static_assert(IsSame<MFromD<DTo>, MFromD<Repartition<TFromD<DTo>, DFrom>>>(),
+                "Mask<DTo> must be the same type as "
+                "Mask<Repartition<TFromD<DTo>, DFrom>>>()");
+  // Mask lanes are all-0 or all-1, so single-instruction uzp1 (ConcatEven)
+  // gives the exact same result as two-instruction saturating sqxtn+sqxtn2.
+  const RebindToUnsigned<DTo> du_to;
+  const auto va = BitCast(du_to, VecFromMask(d_from, a));
+  const auto vb = BitCast(du_to, VecFromMask(d_from, b));
+  return MaskFromVec(BitCast(d_to, ConcatEven(du_to, vb, va)));
+}
+#endif  // HWY_ARCH_ARM_A64
+
 #if HWY_NEON_HAVE_F32_TO_BF16C
 template <class D, HWY_IF_BF16_D(D)>
 HWY_API VFromD<D> OrderedDemote2To(D dbf16, VFromD<Repartition<float, D>> a,
@@ -10007,6 +10020,42 @@ HWY_INLINE size_t CountTrueImpl(hwy::SizeTag<8> /*tag*/, Mask128<T> mask) {
 #endif
 }
 
+#if HWY_ARCH_ARM_A64
+template <typename T>
+HWY_INLINE size_t CountTrue64Impl(hwy::SizeTag<1> /*tag*/, Mask64<T> mask) {
+  const Full64<int8_t> di;
+  int8x8_t raw = BitCast(di, VecFromMask(Full64<T>(), mask)).raw;
+#if HWY_COMPILER_CLANG
+  asm("" : "+w"(raw));
+#endif
+  return static_cast<size_t>(-static_cast<int64_t>(vaddv_s8(raw)));
+}
+template <typename T>
+HWY_INLINE size_t CountTrue64Impl(hwy::SizeTag<2> /*tag*/, Mask64<T> mask) {
+  const Full64<int16_t> di;
+  int16x4_t raw = BitCast(di, VecFromMask(Full64<T>(), mask)).raw;
+#if HWY_COMPILER_CLANG
+  asm("" : "+w"(raw));
+#endif
+  return static_cast<size_t>(-static_cast<int64_t>(vaddv_s16(raw)));
+}
+template <typename T>
+HWY_INLINE size_t CountTrue64Impl(hwy::SizeTag<4> /*tag*/, Mask64<T> mask) {
+  const Full64<int32_t> di;
+  int32x2_t raw = BitCast(di, VecFromMask(Full64<T>(), mask)).raw;
+#if HWY_COMPILER_CLANG
+  asm("" : "+w"(raw));
+#endif
+  return static_cast<size_t>(-static_cast<int64_t>(vaddv_s32(raw)));
+}
+template <typename T>
+HWY_INLINE size_t CountTrue64Impl(hwy::SizeTag<8> /*tag*/, Mask64<T> mask) {
+  const Full64<int64_t> di;
+  int64x1_t raw = BitCast(di, VecFromMask(Full64<T>(), mask)).raw;
+  return static_cast<size_t>(-vget_lane_s64(raw, 0));
+}
+#endif  // HWY_ARCH_ARM_A64
+
 }  // namespace detail
 
 // Full
@@ -10015,12 +10064,27 @@ HWY_API size_t CountTrue(D /* tag */, Mask128<T> mask) {
   return detail::CountTrueImpl(hwy::SizeTag<sizeof(T)>(), mask);
 }
 
+#if HWY_ARCH_ARM_A64
+// Half (exact 64-bit vector: no unused upper lanes)
+template <class D, HWY_IF_V_SIZE_D(D, 8)>
+HWY_API size_t CountTrue(D /* tag */, MFromD<D> mask) {
+  return detail::CountTrue64Impl(hwy::SizeTag<sizeof(TFromD<D>)>(), mask);
+}
+
+// Partial (<= 4 bytes: upper lanes in 64-bit register are undefined)
+template <class D, HWY_IF_V_SIZE_LE_D(D, 4)>
+HWY_API size_t CountTrue(D d, MFromD<D> mask) {
+  constexpr int kDiv = 4 * sizeof(TFromD<D>);
+  return PopCount(detail::NibblesFromMask(d, mask)) / kDiv;
+}
+#else
 // Partial
 template <class D, HWY_IF_V_SIZE_LE_D(D, 8)>
 HWY_API size_t CountTrue(D d, MFromD<D> mask) {
   constexpr int kDiv = 4 * sizeof(TFromD<D>);
   return PopCount(detail::NibblesFromMask(d, mask)) / kDiv;
 }
+#endif  // HWY_ARCH_ARM_A64
 
 template <class D>
 HWY_API size_t FindKnownFirstTrue(D d, MFromD<D> mask) {
