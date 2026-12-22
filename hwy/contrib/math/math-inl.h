@@ -2491,8 +2491,6 @@ HWY_INLINE V Pow(D d, V a, V b) {
   using T = TFromD<decltype(d)>;
   using TI = MakeSigned<T>;
 
-  const RebindToSigned<decltype(d)> di;
-
   const auto kZero = Zero(d);
   const auto kOne = Set(d, static_cast<T>(1));
 
@@ -2500,6 +2498,20 @@ HWY_INLINE V Pow(D d, V a, V b) {
       And(Gt(a, Set(d, NegativeInfOrLowestValue<T>())), Lt(a, kZero));
 
   const auto abs_b = Abs(b);
+#if (HWY_ARCH_X86 && HWY_TARGET > HWY_AVX3 && HWY_TARGET <= HWY_SSE4) || \
+    HWY_ARCH_ARM_A64
+  // Hardware Trunc is single-instruction on SSE4/AVX2/AArch64: b is an integer
+  // (or +-inf) iff b == Trunc(b), and an odd integer iff additionally
+  // 0.5*b != Trunc(0.5*b). Exact for all IEEE-754 floats (avoids emulated
+  // f64<->i64 ConvertTo on SSE4/AVX2).
+  const auto b_is_integer_or_inf = Eq(b, Trunc(b));
+  const auto half_b = Mul(b, Set(d, static_cast<T>(0.5)));
+  const auto b_is_odd_integer =
+      And(b_is_integer_or_inf, Ne(half_b, Trunc(half_b)));
+  const auto result_sign =
+      And(a, IfThenElseZero(b_is_odd_integer, SignBit(d)));
+#else
+  const RebindToSigned<decltype(d)> di;
   const auto b_int = ConvertTo(di, b);
   const auto b_is_integer_or_inf =
       Or(Eq(b, ConvertTo(d, b_int)), Ge(abs_b, Set(d, MantissaEnd<T>())));
@@ -2519,6 +2531,7 @@ HWY_INLINE V Pow(D d, V a, V b) {
                  And(IfThenZeroElse(Eq(b_int, Set(di, LimitsMax<TI>())), b_int),
                      IfThenElseZero(RebindMask(di, b_is_integer_or_inf),
                                     Set(di, 1))))));
+#endif
 
   // If -inf < a[i] < 0 and b[i] is not an integer or infinity, then force a2[i]
   // to NaN as the result of pow(a[i], b[i]) will be NaN in this case.
@@ -2968,8 +2981,20 @@ HWY_INLINE V Gamma(D d, V a) {
   const V ra = Round(a);
   const V frac = Sub(a, ra);
   const V s_mag = Sin(d, Mul(kPi, frac));
+  M odd;
+#if HWY_ARCH_X86 && HWY_TARGET > HWY_AVX3 && HWY_TARGET <= HWY_SSE4
+  // Avoid emulated f64->i64 ConvertTo on SSE4/AVX2 (f32 has native cvttps2dq).
+  HWY_IF_CONSTEXPR(sizeof(T) == 8) {
+    const V half_ra = Mul(ra, kHalf);
+    odd = Ne(half_ra, Trunc(half_ra));
+  } else {
+    const RebindToSigned<decltype(d)> di;
+    odd = RebindMask(d, Ne(And(ConvertTo(di, ra), Set(di, 1)), Zero(di)));
+  }
+#else
   const RebindToSigned<decltype(d)> di;
-  const M odd = RebindMask(d, Ne(And(ConvertTo(di, ra), Set(di, 1)), Zero(di)));
+  odd = RebindMask(d, Ne(And(ConvertTo(di, ra), Set(di, 1)), Zero(di)));
+#endif
   const V s_signed = MaskedXorOr(s_mag, odd, s_mag, SignBit(d));
   const V refl = Div(kPi, Mul(s_signed, gamma_w));
 
