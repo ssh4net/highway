@@ -334,6 +334,19 @@ HWY_INLINE void NativeCompressStore(Vec512<double> v, Mask512<double> mask,
 // For u8x16 and <= u16x16 we can avoid store+load for Compress because there is
 // only a single compressed vector (u32x16). Other EmuCompress are implemented
 // after the EmuCompressStore they build upon.
+template <size_t N>
+static HWY_INLINE Vec128<uint8_t, N> Avx3TruncateU32ToU8(Vec128<uint32_t, N> v) {
+  return Vec128<uint8_t, N>{_mm_cvtepi32_epi8(v.raw)};
+}
+static HWY_INLINE Vec128<uint8_t, 8> Avx3TruncateU32ToU8(Vec256<uint32_t> v) {
+  return Vec128<uint8_t, 8>{_mm256_cvtepi32_epi8(v.raw)};
+}
+#if HWY_MAX_BYTES >= 64
+static HWY_INLINE Vec128<uint8_t, 16> Avx3TruncateU32ToU8(Vec512<uint32_t> v) {
+  return Vec128<uint8_t, 16>{_mm512_cvtepi32_epi8(v.raw)};
+}
+#endif
+
 template <class V, HWY_IF_U8(TFromV<V>),
           HWY_IF_LANES_LE_D(DFromV<V>, HWY_MAX_BYTES / 4)>
 static HWY_INLINE HWY_MAYBE_UNUSED V EmuCompress(V v, MFromD<DFromV<V>> mask) {
@@ -343,7 +356,7 @@ static HWY_INLINE HWY_MAYBE_UNUSED V EmuCompress(V v, MFromD<DFromV<V>> mask) {
 
   using M32 = MFromD<decltype(d32)>;
   const M32 m0 = PromoteMaskTo(d32, d, mask);
-  return TruncateTo(d, Compress(v0, m0));
+  return Avx3TruncateU32ToU8(NativeCompress(v0, m0));
 }
 
 template <class V, HWY_IF_U16(TFromV<V>),
@@ -389,7 +402,135 @@ static HWY_INLINE HWY_MAYBE_UNUSED void EmuCompressStore(
   EmuCompressStore(v1, m1, dh, unaligned + CountTrue(dh, m0));
 }
 
-// Finally, the remaining EmuCompress for wide vectors, using EmuCompressStore.
+// Finally, the remaining EmuCompress for wide vectors.
+#if HWY_TARGET > HWY_AVX3_DL && HWY_MAX_BYTES >= 64
+
+static HWY_INLINE auto GetAvx3ShiftUpBytes256Table()
+    -> const uint8_t (&)[17 * 32] {
+  // Entry s in [0..16] shifts a 16-byte vector duplicated across both 128-bit
+  // lanes up by s bytes, zeroing bytes < s and >= s + 16.
+  alignas(32) static constexpr uint8_t kShiftUp[17 * 32] = {
+      0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,
+      12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 0
+      0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,
+      11,   12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 1
+      0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,
+      10,   11,   12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 2
+      0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,
+      9,    10,   11,   12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 3
+      0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,
+      8,    9,    10,   11,   12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 4
+      0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,
+      7,    8,    9,    10,   11,   12,   13,   14,   15,   0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 5
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,
+      6,    7,    8,    9,    10,   11,   12,   13,   14,   15,   0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 6
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,    4,
+      5,    6,    7,    8,    9,    10,   11,   12,   13,   14,   15,   0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 7
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,
+      4,    5,    6,    7,    8,    9,    10,   11,   12,   13,   14,   15,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 8
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,    2,
+      3,    4,    5,    6,    7,    8,    9,    10,   11,   12,   13,   14,
+      15,   0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 9
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,    1,
+      2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   12,   13,
+      14,   15,   0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  // s = 10
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,
+      1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   12,
+      13,   14,   15,   0x80, 0x80, 0x80, 0x80, 0x80,  // s = 11
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,
+      12,   13,   14,   15,   0x80, 0x80, 0x80, 0x80,  // s = 12
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,
+      11,   12,   13,   14,   15,   0x80, 0x80, 0x80,  // s = 13
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,
+      10,   11,   12,   13,   14,   15,   0x80, 0x80,  // s = 14
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,    8,
+      9,    10,   11,   12,   13,   14,   15,   0x80,  // s = 15
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0,    1,    2,    3,    4,    5,    6,    7,
+      8,    9,    10,   11,   12,   13,   14,   15};  // s = 16
+  return kShiftUp;
+}
+
+// Register-only 32x u8 compress on base AVX3 (no VBMI2): compress two 16-byte
+// halves via u32x16 vpcompressd, then splice in one masked vpshufb.
+static HWY_INLINE HWY_MAYBE_UNUSED Vec256<uint8_t> EmuCompress(
+    Vec256<uint8_t> v, Mask256<uint8_t> mask) {
+  const Full256<uint8_t> d;
+  const Full128<uint8_t> dh;
+  const Mask128<uint8_t> m0 = LowerHalfOfMask(dh, mask);
+  const Mask128<uint8_t> m1 = UpperHalfOfMask(dh, mask);
+  const Vec128<uint8_t> c0 = EmuCompress(LowerHalf(dh, v), m0);
+  const Vec128<uint8_t> c1 = EmuCompress(UpperHalf(dh, v), m1);
+  const size_t n0 = CountTrue(dh, m0);
+  const Vec256<uint8_t> shuf = Load(d, GetAvx3ShiftUpBytes256Table() + n0 * 32);
+  const Mask256<uint8_t> ge_n0 = Not(FirstN(d, n0));
+  return Vec256<uint8_t>{_mm256_mask_shuffle_epi8(
+      ZeroExtendVector(d, c0).raw, ge_n0.raw, Combine(d, c1, c1).raw,
+      shuf.raw)};
+}
+
+// Register-only 64x u8 compress on base AVX3 (no VBMI2): compress two 32-byte
+// halves in registers, optionally shift upper half left by 1 byte, shift by
+// floor(n0/2) 16-bit words via vpermw, and masked-merge onto lower half.
+static HWY_INLINE HWY_MAYBE_UNUSED Vec512<uint8_t> EmuCompress(
+    Vec512<uint8_t> v, Mask512<uint8_t> mask) {
+  const Full512<uint8_t> d;
+  const Full256<uint8_t> dh;
+  const Full512<uint16_t> du16;
+  const Mask256<uint8_t> m0 = LowerHalfOfMask(dh, mask);
+  const Mask256<uint8_t> m1 = UpperHalfOfMask(dh, mask);
+  const Vec256<uint8_t> h0 = EmuCompress(LowerHalf(dh, v), m0);
+  const Vec256<uint8_t> h1 = EmuCompress(UpperHalf(dh, v), m1);
+  const size_t n0 = CountTrue(dh, m0);
+
+  const __m512i h1_z = ZeroExtendVector(d, h1).raw;
+  const __m512i prev128 = _mm512_alignr_epi32(h1_z, _mm512_setzero_si512(), 12);
+  const __mmask64 k_odd =
+      static_cast<__mmask64>(-static_cast<int64_t>(n0 & size_t{1}));
+  const __m512i h1_aligned =
+      _mm512_mask_alignr_epi8(h1_z, k_odd, h1_z, prev128, 15);
+  const __m512i idx_w = _mm512_sub_epi16(
+      Iota(du16, uint16_t{0}).raw,
+      Set(du16, static_cast<uint16_t>(n0 >> 1)).raw);
+  const __m512i h1_shifted = _mm512_permutexvar_epi16(idx_w, h1_aligned);
+  const Mask512<uint8_t> ge_n0 = Not(FirstN(d, n0));
+  return Vec512<uint8_t>{
+      _mm512_mask_mov_epi8(ZeroExtendVector(d, h0).raw, ge_n0.raw, h1_shifted)};
+}
+
+// Register-only 32x u16 compress on base AVX3 (no VBMI2): compress two 16-lane
+// halves via u32x16 vpcompressd, then splice in one vpermw.
+static HWY_INLINE HWY_MAYBE_UNUSED Vec512<uint16_t> EmuCompress(
+    Vec512<uint16_t> v, Mask512<uint16_t> mask) {
+  const Full512<uint16_t> d;
+  const Full256<uint16_t> dh;
+  const Mask256<uint16_t> m0 = LowerHalfOfMask(dh, mask);
+  const Mask256<uint16_t> m1 = UpperHalfOfMask(dh, mask);
+  const Vec256<uint16_t> c0 = EmuCompress(LowerHalf(dh, v), m0);
+  const Vec256<uint16_t> c1 = EmuCompress(UpperHalf(dh, v), m1);
+  const size_t n0 = CountTrue(dh, m0);
+  const Vec512<uint16_t> c01 = Combine(d, c1, c0);
+  const Vec512<uint16_t> iota = Iota(d, uint16_t{0});
+  const Mask512<uint16_t> ge_n0 = Not(FirstN(d, n0));
+  const __m512i idx = _mm512_mask_add_epi16(
+      iota.raw, ge_n0.raw, iota.raw, Set(d, static_cast<uint16_t>(16 - n0)).raw);
+  return Vec512<uint16_t>{_mm512_permutexvar_epi16(idx, c01.raw)};
+}
+
+#else
 template <class V, HWY_IF_UNSIGNED_V(V),
           HWY_IF_T_SIZE_ONE_OF_V(V, (1 << 1) | (1 << 2)),
           HWY_IF_LANES_GT_D(DFromV<V>, HWY_MAX_BYTES / 4)>
@@ -402,6 +543,7 @@ static HWY_INLINE HWY_MAYBE_UNUSED V EmuCompress(V v, MFromD<DFromV<V>> mask) {
   EmuCompressStore(v, mask, d, buf);
   return Load(d, buf);
 }
+#endif  // HWY_TARGET > HWY_AVX3_DL && HWY_MAX_BYTES >= 64
 
 }  // namespace detail
 
