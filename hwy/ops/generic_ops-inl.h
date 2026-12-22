@@ -6615,6 +6615,89 @@ HWY_API V MaskedApproximateReciprocalSqrt(M m, V v) {
 
 // ------------------------------ Compress*
 
+#if HWY_MIN_BYTES >= 32
+namespace detail {
+
+// Shuffle indices to shift a duplicated 128-bit vector [c | c] up by `s` bytes
+// (s in 0..16) across 256 bits. Bytes outside [s, s+15] have 0x80 (negative),
+// so TableLookupBytesOr0 zeros them and IfNegativeThenElse selects the other
+// source directly via vpblendvb without an extra compare.
+static HWY_INLINE auto GetShiftUpBytes256Table() -> const uint8_t (&)[17 * 32] {
+  alignas(32) static constexpr uint8_t kShiftUpBytes256[17 * 32] = {
+      // s = 0
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 1
+      0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+      15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 2
+      0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+      14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 3
+      0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+      13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 4
+      0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+      12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 5
+      0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      11, 12, 13, 14, 15, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 6
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+      10, 11, 12, 13, 14, 15, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 7
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+      9, 10, 11, 12, 13, 14, 15, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 8
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7,
+      8, 9, 10, 11, 12, 13, 14, 15,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 9
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6,
+      7, 8, 9, 10, 11, 12, 13, 14,
+      15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 10
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5,
+      6, 7, 8, 9, 10, 11, 12, 13,
+      14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 11
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4,
+      5, 6, 7, 8, 9, 10, 11, 12,
+      13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80,
+      // s = 12
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3,
+      4, 5, 6, 7, 8, 9, 10, 11,
+      12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80,
+      // s = 13
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2,
+      3, 4, 5, 6, 7, 8, 9, 10,
+      11, 12, 13, 14, 15, 0x80, 0x80, 0x80,
+      // s = 14
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1,
+      2, 3, 4, 5, 6, 7, 8, 9,
+      10, 11, 12, 13, 14, 15, 0x80, 0x80,
+      // s = 15
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,
+      1, 2, 3, 4, 5, 6, 7, 8,
+      9, 10, 11, 12, 13, 14, 15, 0x80,
+      // s = 16
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  return kShiftUpBytes256;
+}
+
+}  // namespace detail
+#endif  // HWY_MIN_BYTES >= 32
+
 #if (defined(HWY_NATIVE_COMPRESS8) == defined(HWY_TARGET_TOGGLE))
 #ifdef HWY_NATIVE_COMPRESS8
 #undef HWY_NATIVE_COMPRESS8
@@ -6759,6 +6842,227 @@ static HWY_INLINE auto GetCompress8x8Table() -> const uint8_t (&)[2048] {
 
 }  // namespace detail
 
+#if HWY_TARGET <= HWY_SSSE3
+
+namespace detail {
+
+// Splices two 8-byte compressed halves [c0 (0..7) | c1 (8..15)] in one 128-bit
+// register using n0 = PopCount(b0) in [0..8].
+static HWY_INLINE auto GetSplice16Table() -> const uint8_t (&)[9 * 16] {
+  alignas(16) static constexpr uint8_t kSplice16[9 * 16] = {
+      8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0, 1, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80,
+      0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80,
+      0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80,
+      0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 0x80,
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  return kSplice16;
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1)>
+static HWY_INLINE uint64_t LoadMaskBits8(D d, const uint8_t* HWY_RESTRICT bits) {
+  const size_t kN = Lanes(d);
+  uint64_t mask_bits = bits[0];
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) < 8) {
+    mask_bits &= (uint64_t{1} << kN) - 1u;
+  }
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) >= 16) {
+    mask_bits |= static_cast<uint64_t>(bits[1]) << 8;
+  }
+  HWY_IF_CONSTEXPR(HWY_MAX_LANES_D(D) >= 32) {
+    mask_bits |= static_cast<uint64_t>(bits[2]) << 16;
+    mask_bits |= static_cast<uint64_t>(bits[3]) << 24;
+  }
+  return mask_bits;
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_LE_D(D, 8)>
+static HWY_INLINE VFromD<D> CompressBits8Impl(D d, VFromD<D> v,
+                                              uint64_t mask_bits) {
+  const Rebind<uint8_t, D> du8;
+  const uint8_t (&table)[2048] = detail::GetCompress8x8Table();
+  const size_t b0 = static_cast<size_t>(mask_bits & 0xFFu);
+  const auto idx = LoadU(du8, table + b0 * 8);
+  return BitCast(d, TableLookupBytes(BitCast(du8, v), idx));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_D(D, 16)>
+static HWY_INLINE VFromD<D> CompressBits8Impl(D d, VFromD<D> v,
+                                              uint64_t mask_bits) {
+  const Rebind<uint8_t, D> du8;
+  const Half<decltype(du8)> du8h;
+  const uint8_t (&table)[2048] = detail::GetCompress8x8Table();
+  const size_t b0 = static_cast<size_t>(mask_bits & 0xFFu);
+  const size_t b1 = static_cast<size_t>((mask_bits >> 8) & 0xFFu);
+  alignas(16) static constexpr uint8_t kAdd8[16] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8};
+  const auto idx = Add(
+      Combine(du8, LoadU(du8h, table + b1 * 8), LoadU(du8h, table + b0 * 8)),
+      Load(du8, kAdd8));
+  const auto q01 = TableLookupBytes(BitCast(du8, v), idx);
+  const size_t n0 = PopCount(b0);
+  const auto splice = Load(du8, detail::GetSplice16Table() + n0 * 16);
+  return BitCast(d, TableLookupBytesOr0(q01, splice));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_LE_D(D, 16)>
+static HWY_INLINE size_t CompressBits8StoreImpl(
+    D d, VFromD<D> v, uint64_t mask_bits, TFromD<D>* HWY_RESTRICT unaligned) {
+  const auto compressed = CompressBits8Impl(d, v, mask_bits);
+  const size_t count = PopCount(mask_bits);
+  StoreU(compressed, d, unaligned);
+  detail::MaybeUnpoison(unaligned, count);
+  return count;
+}
+
+#if HWY_MIN_BYTES >= 32
+// Compresses each 128-bit lane independently in 2 vpshufb instructions.
+template <class DU8, HWY_IF_U8_D(DU8), HWY_IF_V_SIZE_D(DU8, 32)>
+static HWY_INLINE VFromD<DU8> CompressBits8Halves256(DU8 du8, VFromD<DU8> vu8,
+                                                     uint64_t mask_bits) {
+  const Half<DU8> du8_128;
+  const Half<decltype(du8_128)> du8_64;
+  const uint8_t (&table)[2048] = detail::GetCompress8x8Table();
+  const uint8_t (&splice16)[9 * 16] = detail::GetSplice16Table();
+  const size_t b0 = static_cast<size_t>(mask_bits & 0xFFu);
+  const size_t b1 = static_cast<size_t>((mask_bits >> 8) & 0xFFu);
+  const size_t b2 = static_cast<size_t>((mask_bits >> 16) & 0xFFu);
+  const size_t b3 = static_cast<size_t>((mask_bits >> 24) & 0xFFu);
+  alignas(32) static constexpr uint8_t kAdd8[32] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8,
+      0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8};
+  const auto idx01 = Combine(du8_128, LoadU(du8_64, table + b1 * 8),
+                             LoadU(du8_64, table + b0 * 8));
+  const auto idx23 = Combine(du8_128, LoadU(du8_64, table + b3 * 8),
+                             LoadU(du8_64, table + b2 * 8));
+  const auto idx = Add(Combine(du8, idx23, idx01), Load(du8, kAdd8));
+  const auto q0123 = TableLookupBytes(vu8, idx);
+  const size_t p0 = PopCount(b0);
+  const size_t p2 = PopCount(b2);
+  const auto splice = Combine(du8, Load(du8_128, splice16 + p2 * 16),
+                              Load(du8_128, splice16 + p0 * 16));
+  return TableLookupBytesOr0(q0123, splice);
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_D(D, 32)>
+static HWY_INLINE VFromD<D> CompressBits8Impl(D d, VFromD<D> v,
+                                              uint64_t mask_bits) {
+  const Rebind<uint8_t, D> du8;
+  const Rebind<int8_t, D> di8;
+  const Half<decltype(du8)> du8_128;
+  const auto c01 = CompressBits8Halves256(du8, BitCast(du8, v), mask_bits);
+  const size_t n0 = PopCount(mask_bits & 0xFFFFu);
+  const auto c1 = UpperHalf(du8_128, c01);
+  const auto shuf = Load(du8, detail::GetShiftUpBytes256Table() + n0 * 32);
+  const auto c1_shifted = TableLookupBytesOr0(Combine(du8, c1, c1), shuf);
+  return BitCast(d, IfNegativeThenElse(BitCast(di8, shuf), BitCast(di8, c01),
+                                       BitCast(di8, c1_shifted)));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1), HWY_IF_V_SIZE_D(D, 32)>
+static HWY_INLINE size_t CompressBits8StoreImpl(
+    D /*d*/, VFromD<D> v, uint64_t mask_bits,
+    TFromD<D>* HWY_RESTRICT unaligned) {
+  const Rebind<uint8_t, D> du8;
+  const Half<decltype(du8)> du8_128;
+  const Half<decltype(du8_128)> du8_64;
+  const Rebind<TFromD<D>, decltype(du8_64)> d64;
+  const uint8_t (&table)[2048] = detail::GetCompress8x8Table();
+
+  const auto vu8 = BitCast(du8, v);
+  const auto v0 = LowerHalf(du8_128, vu8);
+  const auto v1 = UpperHalf(du8_128, vu8);
+
+  const size_t b0 = static_cast<size_t>(mask_bits & 0xFFu);
+  const size_t b1 = static_cast<size_t>((mask_bits >> 8) & 0xFFu);
+  const size_t b2 = static_cast<size_t>((mask_bits >> 16) & 0xFFu);
+  const size_t b3 = static_cast<size_t>((mask_bits >> 24) & 0xFFu);
+
+  const auto q0 = TableLookupBytes(v0, ZeroExtendVector(du8_128, LoadU(du8_64, table + b0 * 8)));
+  const auto q1 = TableLookupBytes(ShiftRightBytes<8>(du8_128, v0),
+                                   ZeroExtendVector(du8_128, LoadU(du8_64, table + b1 * 8)));
+  const auto q2 = TableLookupBytes(v1, ZeroExtendVector(du8_128, LoadU(du8_64, table + b2 * 8)));
+  const auto q3 = TableLookupBytes(ShiftRightBytes<8>(du8_128, v1),
+                                   ZeroExtendVector(du8_128, LoadU(du8_64, table + b3 * 8)));
+
+  const size_t p0 = PopCount(b0);
+  const size_t p01 = PopCount(mask_bits & 0xFFFFu);
+  const size_t p2 = PopCount(b2);
+  const size_t count = PopCount(mask_bits);
+
+  StoreU(BitCast(d64, LowerHalf(du8_64, q0)), d64, unaligned);
+  StoreU(BitCast(d64, LowerHalf(du8_64, q1)), d64, unaligned + p0);
+  StoreU(BitCast(d64, LowerHalf(du8_64, q2)), d64, unaligned + p01);
+  StoreU(BitCast(d64, LowerHalf(du8_64, q3)), d64, unaligned + p01 + p2);
+
+  detail::MaybeUnpoison(unaligned, count);
+  return count;
+}
+#endif  // HWY_MIN_BYTES >= 32
+
+}  // namespace detail
+
+template <class V, class D, typename T, HWY_IF_T_SIZE(T, 1)>
+HWY_API size_t CompressBitsStore(V v, const uint8_t* HWY_RESTRICT bits, D d,
+                                 T* unaligned) {
+  return detail::CompressBits8StoreImpl(d, v, detail::LoadMaskBits8(d, bits),
+                                        unaligned);
+}
+
+template <class V, class M, class D, typename T, HWY_IF_T_SIZE(T, 1)>
+HWY_API size_t CompressStore(V v, M mask, D d, T* HWY_RESTRICT unaligned) {
+  return detail::CompressBits8StoreImpl(d, v, BitsFromMask(d, mask), unaligned);
+}
+
+template <class V, class M, class D, typename T, HWY_IF_T_SIZE(T, 1)>
+HWY_API size_t CompressBlendedStore(V v, M mask, D d,
+                                    T* HWY_RESTRICT unaligned) {
+  const uint64_t mask_bits = BitsFromMask(d, mask);
+  const size_t count = PopCount(mask_bits);
+  const auto compressed = detail::CompressBits8Impl(d, v, mask_bits);
+  BlendedStore(compressed, FirstN(d, count), d, unaligned);
+  detail::MaybeUnpoison(unaligned, count);
+  return count;
+}
+
+template <class V, class M, typename T = TFromV<V>, HWY_IF_T_SIZE(T, 1)>
+HWY_API V Compress(V v, const M mask) {
+  const DFromV<V> d;
+  return detail::CompressBits8Impl(d, v, BitsFromMask(d, mask));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1)>
+HWY_API VFromD<D> Compress(D d, VFromD<D> v, MFromD<D> mask) {
+  return detail::CompressBits8Impl(d, v, BitsFromMask(d, mask));
+}
+
+template <class V, typename T = TFromV<V>, HWY_IF_T_SIZE(T, 1)>
+HWY_API V CompressBits(V v, const uint8_t* HWY_RESTRICT bits) {
+  const DFromV<V> d;
+  return detail::CompressBits8Impl(d, v, detail::LoadMaskBits8(d, bits));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1)>
+HWY_API VFromD<D> CompressBits(D d, VFromD<D> v,
+                               const uint8_t* HWY_RESTRICT bits) {
+  return detail::CompressBits8Impl(d, v, detail::LoadMaskBits8(d, bits));
+}
+
+template <class V, class M, typename T = TFromV<V>, HWY_IF_T_SIZE(T, 1)>
+HWY_API V CompressNot(V v, M mask) {
+  return Compress(v, Not(mask));
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 1)>
+HWY_API VFromD<D> CompressNot(D /*d*/, VFromD<D> v, MFromD<D> mask) {
+  return CompressNot(v, mask);
+}
+
+#else  // HWY_TARGET > HWY_SSSE3
+
 template <class V, class D, typename T, HWY_IF_T_SIZE(T, 1)>
 HWY_API size_t CompressBitsStore(V v, const uint8_t* HWY_RESTRICT bits, D d,
                                  T* unaligned) {
@@ -6861,6 +7165,8 @@ template <class D, HWY_IF_T_SIZE_D(D, 1)>
 HWY_API VFromD<D> CompressNot(D /*d*/, VFromD<D> v, MFromD<D> mask) {
   return CompressNot(v, mask);
 }
+
+#endif  // HWY_TARGET <= HWY_SSSE3
 
 #endif  // HWY_NATIVE_COMPRESS8
 
@@ -7617,47 +7923,55 @@ static HWY_INLINE Vec256<T> CompressBitsImpl(Vec256<T> v,
 }
 
 // LUTs are infeasible for 2^16 possible masks, so splice together two
-// half-vector Compress.
-template <typename T, HWY_IF_T_SIZE(T, 2)>
-static HWY_INLINE Vec256<T> CompressBitsImpl(Vec256<T> v,
-                                         const uint64_t mask_bits) {
+// half-vector Compress in registers (zero stack buffers / STLF stalls).
+template <bool kNeedPartition, typename T, HWY_IF_T_SIZE(T, 2)>
+static HWY_INLINE Vec256<T> CompressBits16x16(Vec256<T> v,
+                                              const uint64_t mask_bits) {
   const DFromV<decltype(v)> d;
   const RebindToUnsigned<decltype(d)> du;
+  const Repartition<uint8_t, decltype(d)> du8;
+  const Repartition<int8_t, decltype(d)> di8;
   const auto vu16 = BitCast(du, v);  // (required for float16_t inputs)
   const Half<decltype(du)> duh;
+  const Half<decltype(du8)> du8h;
   const auto half0 = LowerHalf(duh, vu16);
   const auto half1 = UpperHalf(duh, vu16);
 
   const uint64_t mask_bits0 = mask_bits & 0xFF;
   const uint64_t mask_bits1 = mask_bits >> 8;
-  const auto compressed0 = detail::CompressBitsImpl(half0, mask_bits0);
-  const auto compressed1 = detail::CompressBitsImpl(half1, mask_bits1);
+  const auto c0 = BitCast(du8h, detail::CompressBitsImpl(half0, mask_bits0));
+  const auto c1 = BitCast(du8h, detail::CompressBitsImpl(half1, mask_bits1));
+  const size_t n0 = PopCount(mask_bits0);
 
-  alignas(32) uint16_t all_true[16];
-  // Store mask=true lanes, left to right.
-  const size_t num_true0 = PopCount(mask_bits0);
-  Store(compressed0, duh, all_true);
-  Store(Zero(duh), duh, all_true + 8);
-  StoreU(compressed1, duh, all_true + num_true0);
+  const uint8_t (&shift_table)[17 * 32] = detail::GetShiftUpBytes256Table();
+  const auto shuf0 = Load(du8, shift_table + n0 * 64);
+  const auto c1_shifted = TableLookupBytesOr0(Combine(du8, c1, c1), shuf0);
+  const auto all_true = IfNegativeThenElse(
+      BitCast(di8, shuf0), BitCast(di8, ZeroExtendVector(du8, c0)),
+      BitCast(di8, c1_shifted));
 
-  HWY_IF_CONSTEXPR(hwy::HWY_NAMESPACE::CompressIsPartition<T>::value) {
-    // Store mask=false lanes, right to left. The second vector fills the upper
-    // half with right-aligned false lanes. The first vector is shifted
-    // rightwards to overwrite the true lanes of the second.
-    alignas(32) uint16_t all_false[16];
-    const size_t num_true1 = PopCount(mask_bits1);
-    Store(Zero(duh), duh, all_false);
-    Store(compressed1, duh, all_false + 8);
-    StoreU(compressed0, duh, all_false + num_true1);
+  HWY_IF_CONSTEXPR(kNeedPartition) {
+    const size_t n1 = PopCount(mask_bits1);
+    const auto shuf1 = Load(du8, shift_table + n1 * 64);
+    const auto c0_shifted = TableLookupBytesOr0(Combine(du8, c0, c0), shuf1);
+    const auto all_false = IfNegativeThenElse(
+        BitCast(di8, shuf1), BitCast(di8, Combine(du8, c1, Zero(du8h))),
+        BitCast(di8, c0_shifted));
 
-    const auto mask = FirstN(du, num_true0 + num_true1);
-    return BitCast(d,
-                   IfThenElse(mask, Load(du, all_true), Load(du, all_false)));
-  }
-  else {
+    const auto mask = FirstN(du, n0 + n1);
+    return BitCast(
+        d, IfThenElse(mask, BitCast(du, all_true), BitCast(du, all_false)));
+  } else {
     // Only care about the mask=true lanes.
-    return BitCast(d, Load(du, all_true));
+    return BitCast(d, all_true);
   }
+}
+
+template <typename T, HWY_IF_T_SIZE(T, 2)>
+static HWY_INLINE Vec256<T> CompressBitsImpl(Vec256<T> v,
+                                             const uint64_t mask_bits) {
+  return CompressBits16x16<hwy::HWY_NAMESPACE::CompressIsPartition<T>::value>(
+      v, mask_bits);
 }
 
 template <typename T, HWY_IF_T_SIZE_ONE_OF(T, (1 << 4) | (1 << 8))>
@@ -7769,17 +8083,80 @@ HWY_API VFromD<D> CompressBits(D /*d*/, VFromD<D> v,
   return CompressBits(v, bits);
 }
 
+namespace detail {
+
+template <class D, HWY_IF_NOT_T_SIZE_D(D, 1)>
+static HWY_INLINE uint64_t LoadMaskBits16_32_64(
+    D d, const uint8_t* HWY_RESTRICT bits) {
+  uint64_t mask_bits = bits[0];
+  const size_t kN = Lanes(d);
+  if (kN > 8) {
+    mask_bits |= static_cast<uint64_t>(bits[1]) << 8;
+  }
+  if (kN < 8) {
+    mask_bits &= (1ULL << kN) - 1ULL;
+  }
+  return mask_bits;
+}
+
+#if HWY_MIN_BYTES >= 32
+template <class D, HWY_IF_T_SIZE_D(D, 2), HWY_IF_V_SIZE_D(D, 32)>
+static HWY_INLINE VFromD<D> CompressNoPartitionBits(D /*d*/, VFromD<D> v,
+                                                    uint64_t mask_bits) {
+  return CompressBits16x16</*kNeedPartition=*/false>(v, mask_bits);
+}
+
+template <class D, HWY_IF_T_SIZE_D(D, 2), HWY_IF_V_SIZE_D(D, 32)>
+static HWY_INLINE size_t CompressBitsStore16_32_64(
+    D /*d*/, VFromD<D> v, uint64_t mask_bits,
+    TFromD<D>* HWY_RESTRICT unaligned) {
+  const RebindToUnsigned<D> du;
+  const Half<D> dh;
+  const Half<decltype(du)> duh;
+  const auto vu16 = BitCast(du, v);
+  const uint64_t mask_bits0 = mask_bits & 0xFF;
+  const uint64_t mask_bits1 = mask_bits >> 8;
+  const auto c0 = detail::CompressBitsImpl(LowerHalf(duh, vu16), mask_bits0);
+  const auto c1 = detail::CompressBitsImpl(UpperHalf(duh, vu16), mask_bits1);
+  const size_t n0 = PopCount(mask_bits0);
+  const size_t count = PopCount(mask_bits);
+  StoreU(BitCast(dh, c0), dh, unaligned);
+  StoreU(BitCast(dh, c1), dh, unaligned + n0);
+  detail::MaybeUnpoison(unaligned, count);
+  return count;
+}
+#endif  // HWY_MIN_BYTES >= 32
+
+template <class D, HWY_IF_NOT_T_SIZE_D(D, 1),
+          hwy::EnableIf<!(sizeof(TFromD<D>) == 2 &&
+                          HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 32)>* =
+              nullptr>
+static HWY_INLINE VFromD<D> CompressNoPartitionBits(D /*d*/, VFromD<D> v,
+                                                    uint64_t mask_bits) {
+  return detail::CompressBitsImpl(v, mask_bits);
+}
+
+template <class D, HWY_IF_NOT_T_SIZE_D(D, 1),
+          hwy::EnableIf<!(sizeof(TFromD<D>) == 2 &&
+                          HWY_MAX_LANES_D(D) * sizeof(TFromD<D>) == 32)>* =
+              nullptr>
+static HWY_INLINE size_t CompressBitsStore16_32_64(
+    D d, VFromD<D> v, uint64_t mask_bits, TFromD<D>* HWY_RESTRICT unaligned) {
+  const size_t count = PopCount(mask_bits);
+  const auto compressed = detail::CompressBitsImpl(v, mask_bits);
+  StoreU(compressed, d, unaligned);
+  detail::MaybeUnpoison(unaligned, count);
+  return count;
+}
+
+}  // namespace detail
+
 template <class D, HWY_IF_NOT_T_SIZE_D(D, 1)>
 HWY_API size_t CompressStore(VFromD<D> v, MFromD<D> m, D d,
                              TFromD<D>* HWY_RESTRICT unaligned) {
   const uint64_t mask_bits = BitsFromMask(d, m);
   HWY_DASSERT(mask_bits < (1ull << MaxLanes(d)));
-  const size_t count = PopCount(mask_bits);
-
-  const auto compressed = Compress(v, m);
-  StoreU(compressed, d, unaligned);
-  detail::MaybeUnpoison(unaligned, count);
-  return count;
+  return detail::CompressBitsStore16_32_64(d, v, mask_bits, unaligned);
 }
 
 template <class D, HWY_IF_NOT_T_SIZE_D(D, 1)>
@@ -7789,7 +8166,7 @@ HWY_API size_t CompressBlendedStore(VFromD<D> v, MFromD<D> m, D d,
   HWY_DASSERT(mask_bits < (1ull << MaxLanes(d)));
   const size_t count = PopCount(mask_bits);
 
-  const auto compressed = Compress(v, m);
+  const auto compressed = detail::CompressNoPartitionBits(d, v, mask_bits);
 #if HWY_NATIVE_STORE_N
   StoreN(compressed, d, unaligned, count);
 #else
@@ -7803,14 +8180,8 @@ HWY_API size_t CompressBlendedStore(VFromD<D> v, MFromD<D> m, D d,
 template <class D, HWY_IF_NOT_T_SIZE_D(D, 1)>
 HWY_API size_t CompressBitsStore(VFromD<D> v, const uint8_t* HWY_RESTRICT bits,
                                  D d, TFromD<D>* HWY_RESTRICT unaligned) {
-  uint64_t mask_bits;
-  const auto compressed = detail::CompressBitsImpl(v, bits, mask_bits);
-  const size_t count = PopCount(mask_bits);
-
-  StoreU(compressed, d, unaligned);
-
-  detail::MaybeUnpoison(unaligned, count);
-  return count;
+  const uint64_t mask_bits = detail::LoadMaskBits16_32_64(d, bits);
+  return detail::CompressBitsStore16_32_64(d, v, mask_bits, unaligned);
 }
 
 #endif  // HWY_NATIVE_COMPRESS16_32_64
