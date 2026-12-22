@@ -162,6 +162,85 @@ HWY_INLINE void EncodeBase64Block(D d, const uint8_t* HWY_RESTRICT input,
 #endif
 }
 
+#elif HWY_IS_LITTLE_ENDIAN && !HWY_HAVE_SCALABLE && \
+    HWY_TARGET != HWY_SCALAR && HWY_TARGET != HWY_EMU128 && \
+    HWY_TARGET != HWY_SSE2
+
+template <class D, HWY_IF_V_SIZE_D(D, 16)>
+HWY_INLINE VFromD<D> LoadBase64Input(D d, const uint8_t* HWY_RESTRICT input) {
+  return LoadU(d, input);
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 32)>
+HWY_INLINE VFromD<D> LoadBase64Input(D d, const uint8_t* HWY_RESTRICT input) {
+  const Half<D> dh;
+  return Combine(d, LoadU(dh, input + 12), LoadU(dh, input));
+}
+
+template <class D, HWY_IF_V_SIZE_D(D, 64)>
+HWY_INLINE VFromD<D> LoadBase64Input(D d, const uint8_t* HWY_RESTRICT input) {
+  const Half<D> dh;
+  const Half<decltype(dh)> dq;
+  const auto lo = Combine(dh, LoadU(dq, input + 12), LoadU(dq, input));
+  const auto hi = Combine(dh, LoadU(dq, input + 36), LoadU(dq, input + 24));
+  return Combine(d, hi, lo);
+}
+
+// Portable Muła/Lemire 128-bit-lane-independent Base64 encoder: encodes
+// 3 * Lanes(d) / 4 input bytes to Lanes(d) output characters (requires at least
+// 3 * Lanes(d) / 4 + 4 readable input bytes).
+template <class D>
+HWY_INLINE void EncodeBase64BlockPortable(D d,
+                                          const uint8_t* HWY_RESTRICT input,
+                                          char* HWY_RESTRICT output) {
+  // Per-128b-block indices mapping 12 input bytes [b0..b11] into four 32-bit
+  // words [b1, b0, b2, b1], [b4, b3, b5, b4], ...
+  HWY_ALIGN static constexpr uint8_t kUnpack[16] = {
+      1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10};
+  const auto in_vec = LoadBase64Input(d, input);
+  const auto grouped = TableLookupBytes(in_vec, LoadDup128(d, kUnpack));
+
+  const Repartition<uint32_t, D> du32;
+  const Repartition<uint16_t, D> du16;
+  const RebindToSigned<D> di8;
+
+  // Sextets a (bits 15..10 of lo u16) and c (bits 11..6 of hi u16) into
+  // bytes 0 and 2 via MulHigh; sextets b and d into bytes 1 and 3 via Mul.
+  const auto t0 =
+      And(BitCast(du32, grouped), Set(du32, uint32_t{0x0FC0FC00u}));
+  const auto t1 = MulHigh(BitCast(du16, t0),
+                          BitCast(du16, Set(du32, uint32_t{0x04000040u})));
+  const auto t2 =
+      And(BitCast(du32, grouped), Set(du32, uint32_t{0x003F03F0u}));
+  const auto t3 =
+      Mul(BitCast(du16, t2), BitCast(du16, Set(du32, uint32_t{0x01000010u})));
+  const auto sextets = BitCast(d, Or(t1, t3));
+
+  // Map sextet s in [0..63] to RFC 4648 ASCII via a 16-entry offset LUT:
+  //   [0..25]  -> lut[13] = +65 ('A'..'Z')
+  //   [26..51] -> lut[0]  = +71 ('a'..'z')
+  //   [52..61] -> lut[1..10] = -4 ('0'..'9')
+  //   62       -> lut[11] = -19 ('+')
+  //   63       -> lut[12] = -16 ('/')
+  HWY_ALIGN static constexpr uint8_t kOffsets[16] = {
+      71,
+      static_cast<uint8_t>(-4),  static_cast<uint8_t>(-4),
+      static_cast<uint8_t>(-4),  static_cast<uint8_t>(-4),
+      static_cast<uint8_t>(-4),  static_cast<uint8_t>(-4),
+      static_cast<uint8_t>(-4),  static_cast<uint8_t>(-4),
+      static_cast<uint8_t>(-4),  static_cast<uint8_t>(-4),
+      static_cast<uint8_t>(-19), static_cast<uint8_t>(-16),
+      65, 0, 0};
+  const auto sub51 = SaturatedSub(sextets, Set(d, uint8_t{51}));
+  // Sextets are in [0, 63] < 128, so signed byte compare emits single pcmpgtb.
+  const auto is_upper =
+      RebindMask(d, Lt(BitCast(di8, sextets), Set(di8, int8_t{26})));
+  const auto lut_idx = IfThenElse(is_upper, Set(d, uint8_t{13}), sub51);
+  const auto encoded =
+      Add(sextets, TableLookupBytes(LoadDup128(d, kOffsets), lut_idx));
+  StoreU(encoded, d, reinterpret_cast<uint8_t*>(output));
+}
+
 #endif  // NEON64 || HWY_TARGET <= HWY_AVX3_DL
 
 template <class D>
@@ -315,6 +394,18 @@ HWY_INLINE size_t Base64Encode(const uint8_t* HWY_RESTRICT input,
     detail::EncodeBase64Block(d, input + in, output + out);
   }
 #endif
+#elif HWY_IS_LITTLE_ENDIAN && !HWY_HAVE_SCALABLE && \
+    HWY_TARGET != HWY_SCALAR && HWY_TARGET != HWY_EMU128 && \
+    HWY_TARGET != HWY_SSE2
+  const ScalableTag<uint8_t> d;
+  const size_t output_block = Lanes(d);
+  const size_t input_block = 3 * (output_block / 4);
+  if (output_block >= 16 && input_size >= input_block + 4) {
+    for (; in <= input_size - (input_block + 4);
+         in += input_block, out += output_block) {
+      detail::EncodeBase64BlockPortable(d, input + in, output + out);
+    }
+  }
 #endif
   if (input_size >= 3) {
     for (; in <= input_size - 3; in += 3, out += 4) {
