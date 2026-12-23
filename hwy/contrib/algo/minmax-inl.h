@@ -188,7 +188,8 @@ HWY_INLINE void ChunkMinMaxVec(D d, const T* HWY_RESTRICT in, size_t count,
   min0 = Min(Min(min0, min1), Min(min2, min3));
   max0 = Max(Max(max0, max1), Max(max2, max3));
 
-  for (; i + N <= count; i += N) {
+  // At most 3 full vectors remain after the 4*N unrolled loop.
+  for (size_t rem = 0; rem < 3 && count - i >= N; ++rem, i += N) {
     const Vec<D> v = LoadU(d, in + i);
     min0 = Min(min0, v);
     max0 = Max(max0, v);
@@ -210,7 +211,7 @@ HWY_INLINE size_t FindFirstEqual(D d, const T* HWY_RESTRICT p, size_t len,
   const size_t N = Lanes(d);
   const Vec<D> target = Set(d, value);
   size_t j = 0;
-  for (; j + N <= len; j += N) {
+  for (; len - j >= N; j += N) {
     const Mask<D> eq = Eq(LoadU(d, p + j), target);
     if (HWY_UNLIKELY(!AllFalse(d, eq))) {
       return j + FindKnownFirstTrue(d, eq);
@@ -334,7 +335,8 @@ std::pair<T, T> MinMaxValue(D d, const T* HWY_RESTRICT in, size_t count) {
   min0 = Min(Min(min0, min1), Min(min2, min3));
   max0 = Max(Max(max0, max1), Max(max2, max3));
 
-  for (; i + N <= count; i += N) {
+  // At most 3 full vectors remain after the 4*N unrolled loop.
+  for (size_t rem = 0; rem < 3 && count - i >= N; ++rem, i += N) {
     const Vec<D> v = LoadU(d, in + i);
     min0 = Min(min0, v);
     max0 = Max(max0, v);
