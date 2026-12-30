@@ -8665,7 +8665,77 @@ HWY_INLINE VFromD<D> NativeMaskedLoadExpandOr(
   return VFromD<D>{_mm512_mask_expandloadu_epi64(no.raw, mask.raw, unaligned)};
 }
 
+#if HWY_TARGET > HWY_AVX3_DL  // base AVX3 (no VBMI2)
+
+// Single-instruction narrowing via vpmovdb / vpmovdw (AVX-512F + AVX-512VL).
+template <class DU, HWY_IF_U8_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec512<uint32_t> v) {
+  return VFromD<DU>{_mm512_cvtepi32_epi8(v.raw)};
+}
+template <class DU, HWY_IF_U8_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec256<uint32_t> v) {
+  return VFromD<DU>{_mm256_cvtepi32_epi8(v.raw)};
+}
+template <class DU, size_t N, HWY_IF_U8_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec128<uint32_t, N> v) {
+  return VFromD<DU>{_mm_cvtepi32_epi8(v.raw)};
+}
+template <class DU, HWY_IF_U16_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec512<uint32_t> v) {
+  return VFromD<DU>{_mm512_cvtepi32_epi16(v.raw)};
+}
+template <class DU, HWY_IF_U16_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec256<uint32_t> v) {
+  return VFromD<DU>{_mm256_cvtepi32_epi16(v.raw)};
+}
+template <class DU, size_t N, HWY_IF_U16_D(DU)>
+HWY_INLINE VFromD<DU> Avx3TruncateFromU32(DU, Vec128<uint32_t, N> v) {
+  return VFromD<DU>{_mm_cvtepi32_epi16(v.raw)};
+}
+
+#endif  // HWY_TARGET > HWY_AVX3_DL
+
 }  // namespace detail
+
+template <class V, class M, HWY_IF_T_SIZE_ONE_OF_V(V, (1 << 4) | (1 << 8))>
+HWY_API V Expand(V v, const M mask) {
+  const DFromV<decltype(v)> d;
+  const RebindToUnsigned<decltype(d)> du;
+  const auto mu = RebindMask(du, mask);
+  return BitCast(d, detail::NativeExpand(BitCast(du, v), mu));
+}
+
+// For smaller vectors, it is more efficient to promote to 32-bit, run native
+// vpexpandd, and narrow in a single instruction (vpmovdb/vpmovdw).
+// Works for u8x<=16, u16x<=16 (including Vec256<u16>).
+#if HWY_TARGET > HWY_AVX3_DL  // no VBMI2
+
+template <class V, class M, HWY_IF_T_SIZE_ONE_OF_V(V, (1 << 1) | (1 << 2)),
+          HWY_IF_LANES_LE_D(DFromV<V>, 16)>
+HWY_API V Expand(V v, M mask) {
+  const DFromV<V> d;
+  const RebindToUnsigned<decltype(d)> du;
+  const Rebind<uint32_t, decltype(d)> du32;
+  const VFromD<decltype(du)> vu = BitCast(du, v);
+  using M32 = MFromD<decltype(du32)>;
+  const M32 m32{static_cast<typename M32::Raw>(mask.raw)};
+  return BitCast(
+      d, detail::Avx3TruncateFromU32(du, Expand(PromoteTo(du32, vu), m32)));
+}
+
+template <typename T, HWY_IF_T_SIZE(T, 1)>
+HWY_API Vec256<T> Expand(Vec256<T> v, const Mask256<T> mask) {
+  const Full256<T> d;
+  const Mask128<T> maskL{static_cast<uint16_t>(mask.raw & 0xFFFFu)};
+  const Mask128<T> maskH{static_cast<uint16_t>(mask.raw >> 16)};
+  const size_t countL = PopCount(maskL.raw);
+  const Vec128<T> vH = detail::ShiftRightBytes256To128(v, countL);
+  const Vec128<T> expandL = Expand(LowerHalf(v), maskL);
+  const Vec128<T> expandH = Expand(vH, maskH);
+  return Combine(d, expandH, expandL);
+}
+
+#endif  // HWY_TARGET > HWY_AVX3_DL
 
 template <typename T, HWY_IF_T_SIZE(T, 1)>
 HWY_API Vec512<T> Expand(Vec512<T> v, const Mask512<T> mask) {
@@ -8675,22 +8745,25 @@ HWY_API Vec512<T> Expand(Vec512<T> v, const Mask512<T> mask) {
   const auto mu = RebindMask(du, mask);
   return BitCast(d, detail::NativeExpand(BitCast(du, v), mu));
 #else
-  // LUTs are infeasible for 2^64 possible masks, so splice together two
-  // half-vector Expand.
-  const Full256<T> dh;
-  constexpr size_t N = MaxLanes(d);
-  // We have to shift the input by a variable number of u8. Shuffling requires
-  // VBMI2, in which case we would already have NativeExpand. We instead
-  // load at an offset, which may incur a store to load forwarding stall.
-  alignas(64) T lanes[N];
-  Store(v, d, lanes);
-  using Bits = typename Mask256<T>::Raw;
-  const Mask256<T> maskL{
-      static_cast<Bits>(mask.raw & Bits{(1ULL << (N / 2)) - 1})};
-  const Mask256<T> maskH{static_cast<Bits>(mask.raw >> (N / 2))};
-  const size_t countL = CountTrue(dh, maskL);
+  // Register-only 64-byte shift by countL in [0, 32] via vpermw (even offset)
+  // + valignd/vpalignr (odd byte adjustment), avoiding stack spills / STLF.
+  const Full512<uint16_t> du16;
+  const Mask256<T> maskL{static_cast<uint32_t>(mask.raw & 0xFFFFFFFFu)};
+  const Mask256<T> maskH{static_cast<uint32_t>(mask.raw >> 32)};
+  const size_t countL = PopCount(maskL.raw);
+  const Vec512<uint16_t> indices =
+      Iota(du16, static_cast<uint16_t>(countL >> 1));
+  const __m512i shifted_even = _mm512_permutexvar_epi16(indices.raw, v.raw);
+  const __m512i shifted_next =
+      _mm512_alignr_epi32(shifted_even, shifted_even, 4);
+  const __m256i even256 = _mm512_castsi512_si256(shifted_even);
+  const __m256i odd256 =
+      _mm256_alignr_epi8(_mm512_castsi512_si256(shifted_next), even256, 1);
+  const __mmask32 odd_mask =
+      static_cast<__mmask32>(-static_cast<int32_t>(countL & 1));
+  const Vec256<T> vH{_mm256_mask_mov_epi8(even256, odd_mask, odd256)};
   const Vec256<T> expandL = Expand(LowerHalf(v), maskL);
-  const Vec256<T> expandH = Expand(LoadU(dh, lanes + countL), maskH);
+  const Vec256<T> expandH = Expand(vH, maskH);
   return Combine(d, expandH, expandL);
 #endif
 }
@@ -8721,33 +8794,6 @@ HWY_API Vec512<T> Expand(Vec512<T> v, const Mask512<T> mask) {
   return Combine(d, expandH, expandL);
 #endif  // AVX3
 }
-
-template <class V, class M, HWY_IF_T_SIZE_ONE_OF_V(V, (1 << 4) | (1 << 8))>
-HWY_API V Expand(V v, const M mask) {
-  const DFromV<decltype(v)> d;
-  const RebindToUnsigned<decltype(d)> du;
-  const auto mu = RebindMask(du, mask);
-  return BitCast(d, detail::NativeExpand(BitCast(du, v), mu));
-}
-
-// For smaller vectors, it is likely more efficient to promote to 32-bit.
-// This works for u8x16, u16x8, u16x16 (can be promoted to u32x16), but is
-// unnecessary if HWY_AVX3_DL, which provides native instructions.
-#if HWY_TARGET > HWY_AVX3_DL  // no VBMI2
-
-template <class V, class M, HWY_IF_T_SIZE_ONE_OF_V(V, (1 << 1) | (1 << 2)),
-          HWY_IF_LANES_LE_D(DFromV<V>, 16)>
-HWY_API V Expand(V v, M mask) {
-  const DFromV<V> d;
-  const RebindToUnsigned<decltype(d)> du;
-  const Rebind<uint32_t, decltype(d)> du32;
-  const VFromD<decltype(du)> vu = BitCast(du, v);
-  using M32 = MFromD<decltype(du32)>;
-  const M32 m32{static_cast<typename M32::Raw>(mask.raw)};
-  return BitCast(d, TruncateTo(du, Expand(PromoteTo(du32, vu), m32)));
-}
-
-#endif  // HWY_TARGET > HWY_AVX3_DL
 
 // ------------------------------ LoadExpand
 
