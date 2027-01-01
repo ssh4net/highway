@@ -1982,6 +1982,14 @@ HWY_INLINE Vec256<uint8_t> X86BlendEpi16(Vec256<uint8_t> a, Vec256<uint8_t> b) {
   return Vec256<uint8_t>{_mm256_blend_epi16(a.raw, b.raw, kImm)};
 }
 #endif
+#if HWY_TARGET <= HWY_AVX3
+// Never executed (guarded by V_SIZE <= 32); allows C++14 compilation when
+// HWY_IF_CONSTEXPR expands to plain if.
+template <int kImm>
+HWY_INLINE Vec512<uint8_t> X86BlendEpi16(Vec512<uint8_t> a, Vec512<uint8_t>) {
+  return a;
+}
+#endif
 }  // namespace detail
 #endif  // HWY_ARCH_X86 && HWY_TARGET <= HWY_SSE4
 
